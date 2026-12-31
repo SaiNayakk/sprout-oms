@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.Timestamp;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -117,6 +118,27 @@ public class LedgerOutbox {
         String release = body("release:" + order, "Order didn't go ahead", order.toString(),
                 new Entry().debit(hold(user), paise).credit(cash(user), paise).legs());
         insert("undo-hold:" + order, "UNDO_HOLD", up.write(Map.of("hold", hold, "release", release)));
+    }
+
+    /**
+     * Remembers that a customer owes Sprout. Call inside the transaction that adds the debt's entry: it locks the
+     * customer's row even when there is one already, so {@link #forgetDues} can't miss the entry.
+     */
+    void owes(UUID user) {
+        db.sql("INSERT INTO dues (user_id, since) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET since = dues.since")
+                .params(user, Timestamp.from(clock.instant())).update();
+    }
+
+    /**
+     * Forgets a customer who, when the ledger was asked at {@code asked}, owed nothing; unless a debt of theirs hadn't
+     * reached the ledger by then. Call inside a transaction.
+     */
+    void forgetDues(UUID user, Instant asked) {
+        db.sql("SELECT user_id FROM dues WHERE user_id = ? FOR UPDATE").param(user).query(UUID.class).optional();
+        db.sql("""
+                        DELETE FROM dues WHERE user_id = ? AND NOT EXISTS (
+                            SELECT 1 FROM ledger_outbox WHERE (posted_at IS NULL OR posted_at >= ?) AND body LIKE ?)""")
+                .params(user, Timestamp.from(asked), "%" + dues(user) + "%").update();
     }
 
     static List<Leg> holdLegs(UUID user, long paise) {

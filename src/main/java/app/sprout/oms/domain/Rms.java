@@ -10,6 +10,7 @@ import app.sprout.oms.domain.Upstreams.Quote;
 import app.sprout.oms.domain.Upstreams.Reply;
 import app.sprout.oms.domain.Upstreams.Unreachable;
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * The risk desk, run every couple of seconds: books what the ledger hasn't taken yet, asks the
@@ -39,14 +41,21 @@ public class Rms {
     private final JdbcClient db;
     private final Clock clock;
     private final OmsProperties props;
+    private final TransactionTemplate tx;
 
-    public Rms(Orders orders, LedgerOutbox ledger, Upstreams up, JdbcClient db, Clock clock, OmsProperties props) {
+    private static final int DUES_PER_ROUND = 100;
+    private static final UUID FIRST = new UUID(0, 0);
+    private volatile UUID duesAfter = FIRST;
+
+    public Rms(Orders orders, LedgerOutbox ledger, Upstreams up, JdbcClient db, Clock clock, OmsProperties props,
+               TransactionTemplate tx) {
         this.orders = orders;
         this.ledger = ledger;
         this.up = up;
         this.db = db;
         this.clock = clock;
         this.props = props;
+        this.tx = tx;
     }
 
     @Scheduled(fixedDelayString = "${sprout.oms.rms-every:2s}")
@@ -129,14 +138,19 @@ public class Rms {
         }
     }
 
-    /** Takes what customers owe from their cash, as far as it goes. */
+    /**
+     * Takes what customers owe from their cash, as far as it goes. Each round carries on from where the last one
+     * stopped, so customers with no cash don't keep it from reaching the others.
+     */
     void recoverDues() {
-        List<UUID> owing = db.sql("SELECT user_id FROM dues ORDER BY since LIMIT 100").query(UUID.class).list();
+        List<UUID> owing = db.sql("SELECT user_id FROM dues WHERE user_id > ? ORDER BY user_id LIMIT " + DUES_PER_ROUND)
+                .param(duesAfter).query(UUID.class).list();
         for (UUID user : owing) {
             try {
+                Instant asked = clock.instant();
                 long owed = up.balance(dues(user));
                 if (owed == 0) {
-                    db.sql("DELETE FROM dues WHERE user_id = ?").param(user).update();
+                    tx.executeWithoutResult(s -> ledger.forgetDues(user, asked));
                     continue;
                 }
                 long take = Math.min(owed, up.balance(cash(user)));
@@ -151,5 +165,6 @@ public class Rms {
                 return;
             }
         }
+        duesAfter = owing.size() < DUES_PER_ROUND ? FIRST : owing.get(owing.size() - 1);
     }
 }

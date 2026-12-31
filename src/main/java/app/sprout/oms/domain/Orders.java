@@ -476,7 +476,7 @@ public class Orders {
                 shortfall -= fromProceeds;
                 if (shortfall > 0) {
                     e.debit(dues(user), shortfall);
-                    db.sql("INSERT INTO dues (user_id, since) VALUES (?, ?) ON CONFLICT DO NOTHING").params(user, ts(clock.instant())).update();
+                    ledger.owes(user);
                     log.warn("Order {} left customer {} owing ₹{}", id, user, Money.rupees(shortfall));
                 }
             }
