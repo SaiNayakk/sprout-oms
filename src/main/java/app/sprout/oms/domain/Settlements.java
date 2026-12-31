@@ -83,8 +83,7 @@ public class Settlements {
                     ledger.add("close-out:" + settlementId + ":" + sh.userId() + ":" + sh.symbol(),
                             "Close-out: " + sh.quantity() + " " + sh.symbol() + " sold on " + day + " weren't delivered", settlementId,
                             new Entry().debit(dues(sh.userId()), sh.closeOutPaise()).credit("sprout:clearing-payable", sh.closeOutPaise()));
-                    db.sql("INSERT INTO dues (user_id, since) VALUES (?, ?) ON CONFLICT DO NOTHING").params(sh.userId(), Timestamp.from(clock.instant()))
-                            .update();
+                    ledger.owes(sh.userId());
                     log.warn("Client {} was short {} {} for {}: closed out for ₹{}", sh.userId(), sh.quantity(), sh.symbol(), day,
                             Money.rupees(sh.closeOutPaise()));
                 }
