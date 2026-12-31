@@ -508,6 +508,52 @@ class OmsApiTest {
         assertThat(positions().get(0).path("realisedPnl").asText()).isEqualTo("-1850.00");
     }
 
+    /** {@code u} owes this much, as the ledger has it. */
+    void owes(UUID u, long paise) {
+        BALANCES.merge("customer:" + u + ":dues", paise, Long::sum);
+        BALANCES.merge("sprout:clearing-payable", paise, Long::sum);
+        db.sql("INSERT INTO dues (user_id, since) VALUES (?, ?)").params(u, java.sql.Timestamp.from(clock.instant())).update();
+    }
+
+    @Test
+    void customersWithNothingToPayWithDontHoldUpTheRest() {
+        List<UUID> penniless = java.util.stream.Stream.generate(UUID::randomUUID).limit(100).toList();
+        penniless.forEach(u -> owes(u, 1_00L));
+        clock.advance(Duration.ofSeconds(1));
+        owes(user, 600_00L);
+        try {
+            rms.round();
+            rms.round();
+            rms.round();
+            assertThat(balance("customer:" + user + ":dues")).isZero();
+            assertThat(cashBalance()).isEqualTo(9_400_00L);
+        } finally {
+            penniless.forEach(u -> db.sql("DELETE FROM dues WHERE user_id = ?").param(u).update());
+        }
+    }
+
+    @Test
+    void aDebtTheLedgerHasntHeardOfYetIsNotForgotten() {
+        // more is waiting for the ledger than one round posts, as after the ledger was away: the debt is last
+        for (int i = 0; i < 100; i++) {
+            outbox.add("backlog:" + UUID.randomUUID(), "Waiting", "test", new LedgerOutbox.Entry().debit("sprout:bank", 1).credit("sprout:clearing-payable", 1));
+        }
+        outbox.add("debt:" + user, "A debt", "test", new LedgerOutbox.Entry().debit(LedgerOutbox.dues(user), 600_00L).credit("sprout:clearing-payable", 600_00L));
+        db.sql("INSERT INTO dues (user_id, since) VALUES (?, ?)").params(user, java.sql.Timestamp.from(clock.instant())).update();
+        rms.round();
+        rms.round();
+        rms.round();
+        assertThat(balance("customer:" + user + ":dues")).as("recovered once the ledger had it").isZero();
+        assertThat(cashBalance()).isEqualTo(9_400_00L);
+        clock.advance(Duration.ofSeconds(1));
+        rms.round();
+        assertThat(db.sql("SELECT COUNT(*) FROM dues WHERE user_id = ?").param(user).query(Integer.class).single()).as("and then forgotten").isZero();
+    }
+
+    long cashBalance() {
+        return balance("customer:" + user + ":cash");
+    }
+
     @Test
     void aLossBeyondTheCustomersMoneyBecomesDuesRecoveredFromTheirNextDeposit() throws Exception {
         UUID poor = UUID.randomUUID();
